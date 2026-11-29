@@ -1,0 +1,13 @@
+check,role,passed,value,limit,detail
+Rain on a flat sealed basin raises the water by exactly the rain,gate,True,1.5e-15 m,at most 1e-9 m,"20 mm/h for 30 min, 60 mm/h for 30 min, onto dry ground: 40 mm everywhere; fastest water 0.0e+00 m/s"
+Rain on a basin with hills and islands: water gained equals rain fallen,gate,True,7.1e-15,at most 1e-10,"21,667 m³ fell: a field from 0 to 100 mm/h for 20 min, then 30 mm/h for 10 min"
+A breach hydrograph poured into a sealed basin keeps its volume,gate,True,0.0e+00,at most 1e-10,"rising to 50 m³/s at 5 min, ending at 20 min: 30,000 m³ into 9 cells of dry ground"
+A dam break leaving through an open end matches Ritter's exact solution,gate,True,0.56%,at most 3%,"5 m cells, open end 150 m downstream, 20 s after the dam fails: 2.3% of the water has left; a wall there instead gives 8.0%, as the wave reflects"
+Water in the grid plus water let out equals the start,gate,True,2.4e-16,at most 1e-10,the open-end dam break
+Friction gives Manning's normal depth,gate,True,2.6265 m,within 1% of 2.6265 m,"10 m²/s down a 1% slope, n = 0.05, 3 km channel open at the foot, after 1 hour; mean over the middle third, 0.002% off, cells within 0.00% of each other"
+Every run accounts for its water,gate,True,4.2e-13,at most 1e-10,"start + poured + rained + clamp - let out, against the water there; worst: friction"
+"float32 at 5,200 m: a still lake with islands stays still",gate,True,1.3e-05 m/s,at most 1e-3 m/s,fastest water after 120 s; P0 measured 1.7e-02 m/s before elevations were held above the grid's lowest point
+Nothing from P0 breaks,gate,True,12 of 12,all,pipeline/scripts/p0_solver.py rerun with the new solver
+Discharge stored in the friction channel,info,,9.928 m²/s,,"0.7% under the 10 m²/s poured in: friction acts after each step's pull of gravity, so the stored value sits just under what each step carries, which averages 10 and sets the depth"
+"float32, a still lake 3,700 m above the grid's lowest point",info,,9.7e-03 m/s,,South Lhonak above Chungthang: here the datum cannot help; P2 step 2 compares float32 with float64 on the real valley
+Speed on this laptop's CPU,info,,"0.84 M cell-steps/s float64, 1.21 M float32",,"102,400 cells with friction, an inflow and an open side; P0 measured 0.54 and 0.83 without them"

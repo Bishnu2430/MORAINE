@@ -307,6 +307,39 @@ P1 step 7b, growth curves 2013–2016 from Landsat 8 (`moraine/landsat.py`): the
   Flags are cached in `pipeline/out/p1_landsat/` and maps in `pipeline/data/p1_landsat/`, so a stopped
   run resumes.
 
+## P2 step 1: the solver's new physics against exact answers
+
+```
+.venv\Scripts\python pipeline\scripts\p2_solver.py
+```
+
+No sign-in needed. It runs on the laptop CPU in about ten minutes, P0's checks included. It
+writes `docs/p2/solver-checks.csv` and `docs/p2/solver-step1.png`.
+
+- **Good run:** ends with **9 of 9 gate checks passed**.
+  - Rain on a flat sealed basin leaves exactly the rain total.
+  - A breach hydrograph keeps its volume.
+  - A dam break leaving through an open end matches Ritter within 0.56%; a wall there gives 8.0%.
+  - Friction settles to Manning's normal depth (2.6265 m).
+  - Every run accounts for its water.
+  - A still lake at 5,200 m stays still in float32.
+  - P0's 12 checks still pass.
+- **What was added to `moraine/swe.py`:**
+  - Manning friction, applied implicitly after each step, so it can slow water but never
+    reverse it.
+  - `Inflow`, a breach hydrograph poured into chosen cells.
+  - `Rain`, a rate over time, the same everywhere or a field.
+  - Open sides, where the bed carries on at its slope and depth and discharge are copied from the
+    edge.
+  - A height datum: elevations are held above the grid's lowest point.
+  - Steps stop wherever an inflow or rain series changes, so the water added is exact. Each run
+    counts what was poured in, rained and let out (`Solver.balance`).
+- **INFO lines:**
+  - The stored discharge in the friction channel reads 0.7% low; the depth is right (see the line's
+    detail).
+  - A still lake 3,700 m above the grid's lowest point creeps at about 1 cm/s in float32. Step 2
+    compares float32 with float64 on the real valley.
+
 ## Chorabari (Kedarnath) is not measured from satellites
 
 Even generous composites of 1990-2012 Landsat find at most about 0.02 km² of water near the

@@ -1,4 +1,4 @@
-"""Exact solutions and test set-ups for checking the flood solver (P0 solver spike)."""
+"""Exact solutions and test set-ups for checking the flood solver (P0 spike, P2 step 1)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import time
 import numpy as np
 import torch
 
-from .swe import G, Solver
+from .swe import G, Inflow, Rain, Solver
 
 H0 = 10.0  # m of water behind the dam
 T_END = 20.0  # s after the dam fails
@@ -71,8 +71,10 @@ def _timed_run(solver: Solver, state, t_end: float) -> dict:
 
 
 def ritter_1d(dx: float, axis: str = "x", dtype=torch.float64, offset: float = 0.0, slope: float = 0.0,
-              upstream: float = 600.0, downstream: float = 600.0, t_end: float = T_END, device: str = "cpu") -> dict:
-    """Ritter dam break along one grid axis of a channel 4 cells wide, walls all round.
+              upstream: float = 600.0, downstream: float = 600.0, t_end: float = T_END, open_end: bool = False,
+              device: str = "cpu") -> dict:
+    """Ritter dam break along one grid axis of a channel 4 cells wide, walls all round, or with the
+    downstream end open (open_end): the exact solution then holds to the end, as if the channel went on.
 
     With slope > 0 the bed falls by `slope` m per m downstream. The exact solution is then Ritter's,
     shifted downstream by g slope t² / 2: on a uniform frictionless slope all the water accelerates
@@ -86,9 +88,12 @@ def ritter_1d(dx: float, axis: str = "x", dtype=torch.float64, offset: float = 0
     bed = np.tile(offset - slope * np.append(lo, lo[-1] + dx), (width + 1, 1))
     if axis == "y":
         depth, bed = depth.T, bed.T
-    solver = Solver(bed, dx, dx, dtype=dtype, device=device)
+    end = ("x1" if axis == "x" else "y1",) if open_end else ()
+    solver = Solver(bed, dx, dx, open_sides=end, dtype=dtype, device=device)
     state = solver.state(depth)
     out = _timed_run(solver, state, t_end)
+    out["balance"] = solver.balance(state)
+    out["outflow_share"] = float(state.outflow) / state.start_volume
     h = solver.depth(state).double().cpu().numpy()
     shift = 0.5 * G * slope * t_end ** 2
     xi = x - shift  # distance downstream of the dam in the frame moving with the water
@@ -146,9 +151,10 @@ def lake_bed(n: int = 100, dx: float = 10.0, offset: float = 0.0) -> np.ndarray:
 
 
 def lake_at_rest(level: float, n: int = 100, dx: float = 10.0, t_end: float = 120.0, offset: float = 0.0,
-                 shoreline: str = "pool", dtype=torch.float64, device: str = "cpu") -> dict:
-    """Still water with its surface at `level` m above the basin floor. It must stay still."""
-    solver = Solver(lake_bed(n, dx, offset), dx, dx, shoreline=shoreline, dtype=dtype, device=device)
+                 shoreline: str = "pool", datum: float | None = None, dtype=torch.float64, device: str = "cpu") -> dict:
+    """Still water with its surface at `level` m above the basin floor. It must stay still. `datum`
+    overrides the solver's (its lowest corner), e.g. to put the lake far above the grid's lowest point."""
+    solver = Solver(lake_bed(n, dx, offset), dx, dx, shoreline=shoreline, datum=datum, dtype=dtype, device=device)
     depth = solver.still_water(offset + level)
     state = solver.state(depth)
     wet, deep = depth > 0, depth > 0.1
@@ -199,3 +205,84 @@ def thacker_bowl(dx: float = 25.0, a: float = 1000.0, h0: float = 10.0, offset: 
     out["error"] = float(np.abs(h - end).sum() / end.sum())
     out["iou"] = float((wet & wet_exact).sum() / (wet | wet_exact).sum())
     return out
+
+
+# --- P2 step 1: friction, inflow, open sides, rain ---------------------------------------------------
+
+def rain_on_flat_basin(dtype=torch.float64, device: str = "cpu") -> dict:
+    """Rain on a flat, sealed, dry basin 1 km across: 20 mm/h for 30 min, 60 mm/h for 30 min, then 30
+    min dry. It must leave exactly 40 mm of still water everywhere."""
+    n, dx = 20, 50.0
+    solver = Solver(np.zeros((n + 1, n + 1)), dx, rain=Rain([0.0, 1800.0, 3600.0], [20.0, 60.0]), dtype=dtype,
+                    device=device)
+    state = solver.state(np.zeros((n, n)))
+    solver.run(state, 5400.0)
+    h = solver.depth(state).double()
+    u, v = solver.velocity(state)
+    return {"expected": 0.040, "max_error": float((h - 0.040).abs().max()), "balance": solver.balance(state),
+            "max_speed": float(torch.hypot(u, v).max()), "steps": state.steps}
+
+
+def rain_on_hills(dtype=torch.float64, device: str = "cpu") -> dict:
+    """Rain on the still-lake basin (hills, islands, a 13-degree cone; lake 4 m deep): a field rising
+    from 0 at the west edge to 100 mm/h at the east for 20 min, 10 min dry, then 30 mm/h everywhere
+    for 10 min. The water gained must equal the rain that fell."""
+    n, dx = 50, 20.0
+    ramp = np.tile((np.arange(n) + 0.5) / n * 100.0, (n, 1))
+    rain = Rain([0.0, 1200.0, 1800.0, 2400.0], [ramp, 0.0, 30.0])
+    solver = Solver(lake_bed(n, dx), dx, rain=rain, dtype=dtype, device=device)
+    state = solver.state(solver.still_water(4.0))
+    v0 = solver.volume(state)
+    solver.run(state, 3000.0)
+    fallen = (ramp.sum() * 1200 + 30.0 * n * n * 600) / 1000 / 3600 * dx * dx
+    return {"fallen": fallen, "gain_error": abs(solver.volume(state) - v0 - fallen) / fallen,
+            "balance": solver.balance(state), "steps": state.steps}
+
+
+def inflow_into_basin(dtype=torch.float64, device: str = "cpu") -> dict:
+    """A breach hydrograph poured into the still-lake basin, dry at the start and sealed: rising to
+    50 m³/s at 5 min and falling to nothing at 20 min, into 9 cells near one corner. Exactly its own
+    volume (30,000 m³) must be there at 25 min."""
+    n, dx = 50, 20.0
+    weights = np.zeros((n, n))
+    weights[1:4, 1:4] = 1 / 9
+    inflow = Inflow([0.0, 300.0, 1200.0], [0.0, 50.0, 0.0], weights)
+    solver = Solver(lake_bed(n, dx), dx, inflow=inflow, dtype=dtype, device=device)
+    state = solver.state(np.zeros((n, n)))
+    solver.run(state, 1500.0)
+    poured = inflow.volume()
+    return {"poured": poured, "counted": state.inflow, "volume_error": abs(solver.volume(state) - poured) / poured,
+            "balance": solver.balance(state), "steps": state.steps}
+
+
+def manning_normal_depth(slope: float = 0.01, q: float = 10.0, n_manning: float = 0.05) -> float:
+    """Depth (m) of steady uniform flow of q m²/s down a wide channel: q = h^(5/3) sqrt(S) / n."""
+    return (n_manning * q / np.sqrt(slope)) ** 0.6
+
+
+def manning_channel(slope: float = 0.01, q: float = 10.0, n_manning: float = 0.05, length: float = 3000.0,
+                    dx: float = 20.0, width_cells: int = 5, t_end: float = 3600.0, dtype=torch.float64,
+                    device: str = "cpu") -> dict:
+    """Steady flow with Manning friction: q m²/s poured into the top of a dry channel on a uniform
+    slope, open at the bottom. Over the middle third it must settle to Manning's normal depth."""
+    nx = int(round(length / dx))
+    x = np.arange(nx + 1) * dx
+    bed = np.tile(-slope * x, (width_cells + 1, 1))
+    weights = np.zeros((width_cells, nx))
+    weights[:, 0] = 1 / width_cells
+    discharge = q * width_cells * dx
+    solver = Solver(bed, dx, manning=n_manning, open_sides=("x1",),
+                    inflow=Inflow([0.0, t_end], [discharge, discharge], weights), dtype=dtype, device=device)
+    state = solver.state(np.zeros((width_cells, nx)))
+    start = time.perf_counter()
+    solver.run(state, t_end)
+    seconds = time.perf_counter() - start
+    h = solver.depth(state).double().cpu().numpy()
+    hu = state.hu.double().cpu().numpy()
+    xc = x[:-1] + dx / 2
+    middle = (xc > length / 3) & (xc < 2 * length / 3)
+    normal = manning_normal_depth(slope, q, n_manning)
+    depth = float(h[:, middle].mean())
+    return {"x": xc, "profile": h.mean(axis=0), "normal": normal, "depth": depth, "error": abs(depth - normal) / normal,
+            "spread": float(np.ptp(h[:, middle])) / normal, "discharge": float(hu[:, middle].mean()),
+            "balance": solver.balance(state), "steps": state.steps, "cells": solver.cells, "seconds": seconds}
