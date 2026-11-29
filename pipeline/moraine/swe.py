@@ -29,32 +29,90 @@ Pool faces never hold more water than the cell has, so the 2007 positivity argum
 time-step limit, carry over unchanged.
 
 Written in PyTorch so the same code runs on the laptop CPU in float64 for checks and on a Colab
-GPU for the real runs. Friction, rain and open boundaries come in P2; for now every side is a wall.
+GPU for the real runs.
+
+Added in P2 for real floods (docs/p2/plan.md, step 1):
+- Manning friction, applied after each step as an implicit factor on the discharges, so it slows
+  water but can never reverse it, however shallow.
+- An inflow hydrograph (Inflow): discharge poured into chosen cells, for a breach.
+- Rain (Rain): a rate over time, the same everywhere or a field.
+- Open sides: water leaves through them. The bed carries on at its slope beyond the edge, and
+  depth and discharge are copied from the edge cells, so uniform flow passes out unchanged.
+  Every other side is a wall.
+- A height datum: elevations are held relative to the grid's lowest bed point, so float32 keeps
+  millimetres at 5,200 m.
+
+Sources are added at the middle of each time step, and steps stop at every time where an inflow or
+rain series changes slope or value, so the water added is exactly the integral of the series.
+Each State counts the water poured in, rained, let out and added by the safety clamp (balance()).
 """
 
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass
+from typing import Sequence
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
 G = 9.81  # m/s²
 GHOST = 2  # ghost cells on each side, enough for the piecewise-linear reconstruction
 POOL_TOLERANCE = 0.1  # pool a partly dry cell when wet neighbours' surfaces differ from its own by at most this share of its relief
+SIDES = ("x0", "x1", "y0", "y1")  # first and last column, first and last row
+
+
+@dataclass
+class Inflow:
+    """Water poured into the grid: `discharge` (m³/s) varies linearly between `times` (s) and is zero
+    outside them. `weights` (the grid's shape, summing to 1) shares it among cells, e.g. the breach."""
+
+    times: Sequence[float]
+    discharge: Sequence[float]
+    weights: np.ndarray
+
+    def at(self, t: float) -> float:
+        return float(np.interp(t, self.times, self.discharge, left=0.0, right=0.0))
+
+    def volume(self, t_end: float = math.inf) -> float:
+        """Water (m³) poured in by t_end: the exact integral of the piecewise-linear series."""
+        t = np.asarray(self.times, dtype=float)
+        q = np.asarray(self.discharge, dtype=float)
+        stop = min(t_end, t[-1])
+        keep = t < stop
+        ts, qs = np.append(t[keep], stop), np.append(q[keep], self.at(stop))
+        return float(np.sum(0.5 * (qs[1:] + qs[:-1]) * np.diff(ts)))
+
+
+@dataclass
+class Rain:
+    """Rain: rates[i] (mm/h) falls from times[i] to times[i + 1] (s), none outside. Each rate is a number
+    (the same over the whole grid) or an array of the grid's shape (a field, as from GPM IMERG)."""
+
+    times: Sequence[float]
+    rates: Sequence[float | np.ndarray]
+
+    def interval(self, t: float) -> int | None:
+        i = bisect.bisect_right(list(self.times), t) - 1
+        return i if 0 <= i < len(self.rates) else None
 
 
 @dataclass
 class State:
     """Cell averages on the interior grid, each of shape (ny, nx). Row index is y, column index is x."""
 
-    w: torch.Tensor  # cell-average bed plus cell-average depth (m); the water surface where a cell is fully wet
+    w: torch.Tensor  # bed plus depth (m) above the solver's datum; the water surface where a cell is fully wet
     hu: torch.Tensor  # discharge per metre of width along x (m²/s)
     hv: torch.Tensor  # discharge per metre of width along y (m²/s)
     t: float = 0.0  # simulated time (s)
     steps: int = 0
     clamped: torch.Tensor | None = None  # depth (m, summed over cells) added by the safety clamp; should stay ~0
+    start_volume: float = 0.0  # m³ of water at t = 0
+    inflow: float = 0.0  # m³ poured in so far
+    rain: float = 0.0  # m³ rained so far
+    outflow: torch.Tensor | None = None  # m³ let out through open sides so far (0-d, float64)
 
 
 def _minmod(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
@@ -153,25 +211,46 @@ def _sweep(w, level, pool, un, ut, bed_faces, d, theta):
 
 
 class Solver:
-    """A closed rectangular basin with walls on all four sides.
+    """A rectangular grid, walled on every side except those in `open_sides`.
 
     bed: elevation at the cell corners, shape (ny + 1, nx + 1), in metres. dx and dy are the cell size in metres.
     h_dry: depth (m) below which velocities are smoothly damped to zero.
     shoreline: "pool" (default) or "kp07", the paper's original tilted surface, kept for comparison.
+    manning: Manning's n (s/m^(1/3)), a number or an array of the grid's shape; 0 is frictionless.
+    open_sides: any of "x0", "x1" (first and last column) and "y0", "y1" (first and last row).
+    inflow, rain: an Inflow and a Rain, or None.
+    datum: the elevation subtracted from the bed before it is stored; by default its lowest corner.
+    max_dt: the longest time step (s) while the grid has an inflow or rain, so water poured onto dry
+    ground, where no wave sets the step, still arrives a little at a time.
     """
 
     def __init__(self, bed, dx: float, dy: float | None = None, *, cfl: float = 0.25, theta: float = 1.3,
-                 h_dry: float = 1e-3, shoreline: str = "pool", dtype: torch.dtype = torch.float64,
-                 device: str = "cpu"):
+                 h_dry: float = 1e-3, shoreline: str = "pool", manning=0.0, open_sides: Sequence[str] = (),
+                 inflow: Inflow | None = None, rain: Rain | None = None, datum: float | None = None,
+                 max_dt: float = 1.0, dtype: torch.dtype = torch.float64, device: str = "cpu"):
         if shoreline not in ("pool", "kp07"):
             raise ValueError(f"shoreline must be 'pool' or 'kp07', not {shoreline!r}")
-        self.shoreline = shoreline
-        b = torch.as_tensor(bed, dtype=dtype, device=device)
+        if set(open_sides) - set(SIDES):
+            raise ValueError(f"open_sides must be among {SIDES}, not {tuple(open_sides)!r}")
+        self.shoreline, self.open_sides = shoreline, tuple(open_sides)
+        b64 = torch.as_tensor(bed, dtype=torch.float64)
+        self.datum = float(b64.min()) if datum is None else float(datum)
+        b = (b64 - self.datum).to(dtype=dtype, device=device)  # subtracted in float64, then rounded
         self.ny, self.nx = b.shape[0] - 1, b.shape[1] - 1
         self.dx, self.dy = float(dx), float(dy if dy is not None else dx)
-        self.cfl, self.theta, self.eps = cfl, theta, h_dry ** 4
+        self.cfl, self.theta, self.eps, self.h_dry = cfl, theta, h_dry ** 4, h_dry
         self.dtype, self.device = dtype, device
         corners = F.pad(b[None, None], (GHOST,) * 4, mode="reflect")[0, 0]  # bed mirrored across the walls
+        k = GHOST
+        for side in self.open_sides:  # beyond an open side the bed carries on at its slope instead
+            if side == "x0":
+                corners[:, :k] = 2 * corners[:, k:k + 1] - corners[:, :k]
+            elif side == "x1":
+                corners[:, -k:] = 2 * corners[:, -k - 1:-k] - corners[:, -k:]
+            elif side == "y0":
+                corners[:k] = 2 * corners[k:k + 1] - corners[:k]
+            else:
+                corners[-k:] = 2 * corners[-k - 1:-k] - corners[-k:]
         self.bx = 0.5 * (corners[:-1] + corners[1:])  # bed at the midpoints of the x-faces, (ny + 4, nx + 5)
         self.by = 0.5 * (corners[:, :-1] + corners[:, 1:])  # bed at the midpoints of the y-faces, (ny + 5, nx + 4)
         self.bc_padded = 0.5 * (self.bx[:, :-1] + self.bx[:, 1:])  # cell centres, (ny + 4, nx + 4)
@@ -185,6 +264,25 @@ class Solver:
         self.v_break = torch.stack([(k * z[k] - self.z_sum[k - 1]) / 4 for k in (1, 2, 3)])
         self.relief = z[3] - z[0]
 
+        n = torch.as_tensor(manning, dtype=dtype, device=device)
+        self.n2 = n * n if bool((n > 0).any()) else None
+        self.inflow, self.rain, self.max_dt = inflow, rain, max_dt
+        self._inflow_cells = None
+        if inflow is not None:
+            weights = torch.as_tensor(inflow.weights, dtype=torch.float64)
+            if weights.shape != self.bc.shape or abs(float(weights.sum()) - 1) > 1e-9:
+                raise ValueError("inflow weights must have the grid's shape and sum to 1")
+            self._inflow_cells = (weights / (self.dx * self.dy)).to(dtype=dtype, device=device)
+        self._rain_depth, self._rain_volume = [], []  # per interval: depth rate (m/s) and volume rate (m³/s)
+        for rate in (rain.rates if rain is not None else []):
+            r = torch.as_tensor(rate, dtype=torch.float64) / 1000 / 3600
+            if r.ndim and r.shape != self.bc.shape:
+                raise ValueError("a rain field must have the grid's shape")
+            self._rain_volume.append(float(r.sum() if r.ndim else r * self.cells) * self.dx * self.dy)
+            self._rain_depth.append(r.to(dtype=dtype, device=device) if r.ndim else float(r))
+        self._breaks = sorted({float(t) for t in (list(inflow.times) if inflow else [])
+                               + (list(rain.times) if rain else [])})
+
     @property
     def cells(self) -> int:
         return self.nx * self.ny
@@ -196,12 +294,26 @@ class Solver:
         zeros = torch.zeros_like(h)
         hu = zeros.clone() if hu is None else torch.as_tensor(hu, dtype=self.dtype, device=self.device)
         hv = zeros.clone() if hv is None else torch.as_tensor(hv, dtype=self.dtype, device=self.device)
-        return State(self.bc + h, hu, hv, clamped=torch.zeros((), dtype=torch.float64, device=self.device))
+        zero = torch.zeros((), dtype=torch.float64, device=self.device)
+        return State(self.bc + h, hu, hv, clamped=zero, outflow=zero.clone(),
+                     start_volume=float(h.double().sum()) * self.dx * self.dy)
+
+    def surface(self, s: State) -> torch.Tensor:
+        """Water surface (bed plus depth) in metres above sea level, in float64."""
+        return s.w.double() + self.datum
+
+    def balance(self, s: State) -> float:
+        """Water unaccounted for, as a share of all the water that has been in the grid: the volume now
+        against the start, plus inflow, rain and clamp, minus outflow."""
+        expected = s.start_volume + s.inflow + s.rain + self.clamped_volume(s) - float(s.outflow)
+        total = s.start_volume + s.inflow + s.rain
+        return abs(self.volume(s) - expected) / total if total > 0 else 0.0
 
     def still_water(self, level) -> torch.Tensor:
         """Cell-average depths of still water with its surface at `level` m; pass to state() for a lake at rest."""
         z = self.z[:, GHOST:-GHOST, GHOST:-GHOST]
-        level = torch.as_tensor(level, dtype=self.dtype, device=self.device)
+        level = torch.as_tensor(level, dtype=torch.float64) - self.datum
+        level = level.to(dtype=self.dtype, device=self.device)
         partial = torch.clamp(level - z, min=0).mean(dim=0)
         return torch.where(level >= z[3], level - self.bc, partial)
 
@@ -226,12 +338,34 @@ class Solver:
         """Water (m³) the safety clamp added to stop depths going negative. A correct run keeps this near zero."""
         return float(s.clamped) * self.dx * self.dy
 
-    def _rates(self, w, hu, hv):
+    def _padded(self, w, hu, hv):
+        """w, hu and hv with GHOST cells all round: mirrored across walls (the normal discharge flipped),
+        and beyond an open side the edge cell's depth over the continued bed, with its discharges."""
+        wp, hup, hvp = _mirror(w), _mirror(hu, sign_x=-1.0), _mirror(hv, sign_y=-1.0)
+        if not self.open_sides:
+            return wp, hup, hvp
+
+        def copied(q):
+            return F.pad(q[None, None], (GHOST,) * 4, mode="replicate")[0, 0]
+
+        wo = self.bc_padded + copied(torch.clamp(w - self.bc, min=0))
+        huo, hvo = copied(hu), copied(hv)
         k = GHOST
-        wp = _mirror(w)
+        ghosts = {"x0": (slice(None), slice(None, k)), "x1": (slice(None), slice(-k, None)),
+                  "y0": (slice(None, k), slice(None)), "y1": (slice(-k, None), slice(None))}
+        for side in self.open_sides:
+            g = ghosts[side]
+            wp[g], hup[g], hvp[g] = wo[g], huo[g], hvo[g]
+        return wp, hup, hvp
+
+    def _rates(self, w, hu, hv):
+        """Rates of change of w, hu and hv from the fluxes and bed slope, the fastest wave speeds, and
+        the rate (m³/s) at which water leaves through the sides (exactly 0 at walls)."""
+        k = GHOST
+        wp, hup, hvp = self._padded(w, hu, hv)
         hp = torch.clamp(wp - self.bc_padded, min=0)
-        up = _velocity(hp, _mirror(hu, sign_x=-1.0), self.eps)
-        vp = _velocity(hp, _mirror(hv, sign_y=-1.0), self.eps)
+        up = _velocity(hp, hup, self.eps)
+        vp = _velocity(hp, hvp, self.eps)
         level, pool = self._pools(wp, hp)
         fw, fu, fv, su, ax = _sweep(wp[k:-k], level[k:-k], pool[k:-k], up[k:-k], vp[k:-k], self.bx[k:-k], self.dx,
                                     self.theta)
@@ -241,7 +375,9 @@ class Solver:
         dw = -(fw[:, 1:] - fw[:, :-1]) / self.dx - (gw[:, 1:] - gw[:, :-1]).T / self.dy
         dhu = -(fu[:, 1:] - fu[:, :-1]) / self.dx - (gu[:, 1:] - gu[:, :-1]).T / self.dy + su
         dhv = -(fv[:, 1:] - fv[:, :-1]) / self.dx - (gv[:, 1:] - gv[:, :-1]).T / self.dy + sv.T
-        return dw, dhu, dhv, torch.stack([ax, ay])
+        out = ((fw[:, -1].double().sum() - fw[:, 0].double().sum()) * self.dy
+               + (gw[:, -1].double().sum() - gw[:, 0].double().sum()) * self.dx)
+        return dw, dhu, dhv, torch.stack([ax, ay]), out
 
     def _pools(self, wp, hp):
         """Pool level of every padded cell, and which cells use it as a flat surface."""
@@ -267,24 +403,63 @@ class Solver:
         dry = w <= self.bc
         return w, torch.where(dry, torch.zeros_like(hu), hu), torch.where(dry, torch.zeros_like(hv), hv)
 
+    def _sources(self, t: float):
+        """The rate of change of w (m/s) from inflow and rain at time t, or None, with their volume
+        rates (m³/s)."""
+        rate, q_in, q_rain = None, 0.0, 0.0
+        if self.inflow is not None:
+            q_in = self.inflow.at(t)
+            if q_in:
+                rate = q_in * self._inflow_cells
+        i = self.rain.interval(t) if self.rain is not None else None
+        if i is not None and self._rain_volume[i]:
+            q_rain = self._rain_volume[i]
+            rate = self._rain_depth[i] if rate is None else rate + self._rain_depth[i]
+        return rate, q_in, q_rain
+
+    def _friction(self, s: State, dt: float) -> None:
+        """Manning friction, implicit: each discharge is divided by 1 + dt g n² |u| / h^(4/3)."""
+        h = self.depth(s)
+        u, v = _velocity(h, s.hu, self.eps), _velocity(h, s.hv, self.eps)
+        factor = 1 + dt * G * self.n2 * torch.sqrt(u * u + v * v) / torch.clamp(h, min=self.h_dry) ** (4 / 3)
+        s.hu, s.hv = s.hu / factor, s.hv / factor
+
     def step(self, s: State, t_stop: float = math.inf) -> float:
         """One second-order Runge-Kutta (SSP) step, never past t_stop. Returns the time step used."""
-        dw, dhu, dhv, speeds = self._rates(s.w, s.hu, s.hv)
+        dw, dhu, dhv, speeds, out1 = self._rates(s.w, s.hu, s.hv)
         ax, ay = speeds.tolist()
         limits = [d / a for d, a in ((self.dx, ax), (self.dy, ay)) if a > 0]
-        dt = min(self.cfl * min(limits) if limits else math.inf, t_stop - s.t)
+        longest = self.max_dt if (self.inflow is not None or self.rain is not None) else math.inf
+        dt = min(self.cfl * min(limits) if limits else math.inf, longest, t_stop - s.t)
         if not math.isfinite(dt):
             raise ValueError("no water is moving and no stop time was given")
+        source, q_in, q_rain = self._sources(s.t + 0.5 * dt)  # midpoint: exact for series linear in the step
+        if source is not None:
+            dw = dw + source
         w1, hu1, hv1 = self._settle(s, s.w + dt * dw, s.hu + dt * dhu, s.hv + dt * dhv)
-        dw, dhu, dhv, _ = self._rates(w1, hu1, hv1)
+        dw, dhu, dhv, _, out2 = self._rates(w1, hu1, hv1)
+        if source is not None:
+            dw = dw + source
         s.w, s.hu, s.hv = self._settle(s, 0.5 * (s.w + w1 + dt * dw), 0.5 * (s.hu + hu1 + dt * dhu),
                                        0.5 * (s.hv + hv1 + dt * dhv))
+        if self.n2 is not None:
+            self._friction(s, dt)
+        s.outflow = s.outflow + 0.5 * dt * (out1 + out2)
+        s.inflow += dt * q_in
+        s.rain += dt * q_rain
         s.t += dt
         s.steps += 1
         return dt
 
     def run(self, s: State, t_end: float) -> State:
-        """Advance s to exactly t_end seconds."""
-        while t_end - s.t > 1e-9 * max(1.0, t_end):
-            self.step(s, t_end)
+        """Advance s to exactly t_end seconds, stopping at every change in the inflow or rain series."""
+        def close(a, b):
+            return abs(a - b) <= 1e-9 * max(1.0, abs(b))
+
+        while not close(s.t, t_end) and s.t < t_end:
+            i = bisect.bisect_right(self._breaks, s.t)
+            while i < len(self._breaks) and close(s.t, self._breaks[i]):
+                i += 1
+            stop = min(t_end, self._breaks[i]) if i < len(self._breaks) else t_end
+            self.step(s, stop)
         return s

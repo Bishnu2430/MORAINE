@@ -34,8 +34,29 @@ P1 finished two weeks ahead.
 
 ## Steps, each with its own check
 
-1. **Solver physics for real floods** (`moraine/swe.py`, `scripts/p2_solver.py`), checked on the
-   laptop against answers known exactly. No outside data.
+1. **Solver physics for real floods. Done 29 Nov 2026, 9 of 9 checks passed** (`moraine/swe.py`,
+   `scripts/p2_solver.py`; `solver-checks.csv`, chart `solver-step1.png`). Checked on the laptop
+   against answers known exactly; no outside data.
+   - **Results:**
+     - Rain on the flat basin left 40 mm everywhere, off by 1.5 × 10⁻¹⁵ m. On the basin with
+       hills, the water gained matched the 21,667 m³ that fell to 7 × 10⁻¹⁵.
+     - The breach hydrograph's 30,000 m³ was all there, to rounding.
+     - The dam break through the open end matched Ritter within 0.56% after 2.3% of the water had
+       left. A wall in the same place gives 8.0%, as the wave reflects back.
+     - Friction settled to 2.6265 m against Manning's 2.6265 m (0.002% off).
+     - Every run's water was accounted for to 4 × 10⁻¹³ or better.
+     - In float32 at 5,200 m the island lake moved at most 0.013 mm/s, against 17 mm/s before
+       the datum.
+     - P0's 12 checks all still pass.
+   - **Info:**
+     - In the friction channel the stored discharge reads 9.93 m²/s, 0.7% under the 10 poured in.
+       Friction acts after each step's pull of gravity, so the stored value sits just under what
+       each step carries; what is carried averages 10 and sets the right depth.
+     - A still lake 3,700 m above the grid's lowest point moves at up to 9.7 mm/s in float32,
+       where the datum cannot help. Step 2 compares float32 with float64 on the real valley.
+     - Speed on the laptop, with friction, an inflow and an open side: 0.84 million cell-steps a
+       second in float64 and 1.21 in float32, so the new physics costs little. A first timing read
+       0.20, because it counted the set-up as well; the script now times the solver alone.
    - **What is added:**
      - Manning friction, applied semi-implicitly so it can slow water but never reverse it.
      - An inflow hydrograph: discharge over time poured into chosen cells, for the breach.

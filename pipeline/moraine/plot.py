@@ -185,6 +185,64 @@ def plot_dam_break(run: dict, refinement: list[tuple[float, float]], t_end: floa
     plt.close(fig)
 
 
+def plot_solver_step1(leaving: dict, open_at: float, t_end: float, h0: float, channel: dict, path: Path) -> None:
+    """P2 step 1. Left: a dam break leaving through an open end, against Ritter's exact solution.
+    Right: steady flow with Manning friction along a channel, against the normal depth."""
+    import numpy as np
+
+    from . import benchmarks as bm  # here, not at the top: the other charts need no solver
+
+    c = COLORS
+    plt.rcParams["font.family"] = ["Segoe UI", "DejaVu Sans"]
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4.6), dpi=150)
+    fig.patch.set_facecolor(c["surface"])
+    for ax in (left, right):
+        _style(ax, c)
+
+    x, h, exact = leaving["x"], leaving["h"], leaving["exact"]
+    shown = x > -350
+    beyond = np.linspace(open_at, 420, 60)
+    left.plot(x[shown], exact[shown], color=c["ink"], linewidth=2, label="Exact solution (Ritter 1892)", zorder=2)
+    left.plot(beyond, bm.ritter_depth(beyond, t_end), color=c["ink"], linewidth=1.2, linestyle=(0, (4, 3)),
+              label="Exact, past the open end", zorder=2)
+    left.scatter(x[shown], h[shown], s=12, color=c["Landsat"], edgecolor=c["surface"], linewidth=0.5,
+                 label=f"Solver, {x[1] - x[0]:g} m cells", zorder=3)
+    left.axvline(open_at, color=c["axis"], linewidth=1, zorder=1)
+    left.text(open_at + 6, h0 * 0.95, "Open end", fontsize=8, color=c["ink2"], va="top")
+    left.set_xlim(-350, 420)
+    left.set_ylim(0, h0 * 1.08)
+    left.set_xlabel("Distance from the dam (m)", color=c["ink2"])
+    left.set_ylabel("Water depth (m)", color=c["ink2"])
+    left.set_title(f"Water leaves cleanly: {t_end:g} s after the dam fails", loc="left", fontsize=12,
+                   fontweight="bold", color=c["ink"], pad=12)
+    legend = left.legend(loc="lower left", frameon=False, fontsize=8)
+    for text in legend.get_texts():
+        text.set_color(c["ink2"])
+
+    km = channel["x"] / 1000
+    right.plot(km, channel["profile"], color=c["Landsat"], linewidth=3, label="Solver after 1 hour", zorder=2)
+    right.axhline(channel["normal"], color=c["ink"], linewidth=1.2, linestyle=(0, (4, 3)),
+                  label=f"Manning's normal depth, {channel['normal']:.2f} m", zorder=3)  # on top: the two coincide
+    right.axvspan(km[-1] / 3, 2 * km[-1] / 3, color=c["band"], zorder=0, label="Middle third, checked")
+    right.set_xlim(0, km[-1] + km[0])
+    right.set_ylim(0, channel["normal"] * 1.6)
+    right.set_xlabel("Distance down the channel (km)", color=c["ink2"])
+    right.set_ylabel("Water depth (m)", color=c["ink2"])
+    right.set_title("Friction gives the right depth", loc="left", fontsize=12, fontweight="bold", color=c["ink"],
+                    pad=12)
+    legend = right.legend(loc="upper right", frameon=False, fontsize=8)
+    for text in legend.get_texts():
+        text.set_color(c["ink2"])
+
+    note = (f"Kurganov-Petrova scheme in PyTorch, float64. Left: a dam holding {h0:g} m of water fails onto a dry, flat, "
+            "frictionless bed; the channel ends in an open side. Right: 10 m²/s poured into the top of a dry\n"
+            "channel on a 1% slope with Manning's n = 0.05, open at the foot.")
+    fig.text(0.01, 0.015, note, fontsize=7.2, color=c["muted"], linespacing=1.4)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    fig.savefig(path, facecolor=c["surface"])
+    plt.close(fig)
+
+
 def plot_baseline(summary: dict, variant: str, label: str, names: dict, path: Path) -> None:
     """One panel per study area: mapped lake area every autumn against the inventory's totals."""
     c = COLORS
